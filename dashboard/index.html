@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trader Skill — Interactive Charts & Portfolio Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">TS</div>
+        <div>
+          <div class="brand-title">Trader Skill</div>
+          <div class="brand-sub">SEC &amp; Market Terminal</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-icon">◈</span> Overview &amp; Allocation
+        </button>
+        <button class="nav-item" data-tab="charts">
+          <span class="nav-icon">◰</span> Price Charts
+        </button>
+        <button class="nav-item" data-tab="copycat">
+          <span class="nav-icon">◎</span> 13F Copycat
+        </button>
+        <button class="nav-item" data-tab="budget">
+          <span class="nav-icon">⊞</span> Budget &amp; Risk
+        </button>
+        <button class="nav-item" data-tab="analyst">
+          <span class="nav-icon">◫</span> Earnings &amp; Margins
+        </button>
+        <button class="nav-item" data-tab="signals">
+          <span class="nav-icon">◉</span> Congress &amp; News
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="safety-badge">PAPER MODE · NO AUTO-ORDERS</div>
+        <p class="disclaimer">
+          Reads public SEC EDGAR, House Clerk &amp; delayed Yahoo Finance data.
+          Education and tooling only — not financial or tax advice.
+        </p>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main-area">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Overview &amp; Allocation</h1>
+          <p id="page-subtitle" class="subtitle">Loading portfolio state…</p>
+        </div>
+        <div class="topbar-pills">
+          <div class="btn-group" id="currency-toggle" title="Display currency (backend config & Alpaca JSON remain USD)">
+            <button class="chip active" data-ccy="INR" type="button">₹ INR</button>
+            <button class="chip" data-ccy="USD" type="button">$ USD</button>
+          </div>
+          <span id="fx-pill" class="pill pill-ok">1 USD = ₹—</span>
+          <span id="clock-pill" class="pill pill-muted">NYSE: —</span>
+          <span id="source-pill" class="pill pill-info">13F: —</span>
+          <button id="btn-refresh" class="btn btn-secondary" type="button">↻ Refresh</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB: OVERVIEW -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid" id="overview-kpis"></div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>Target Allocation &amp; Cash Buffer</h2>
+              <span class="card-tag">trader-budget</span>
+            </div>
+            <div id="chart-allocation-donut" class="chart-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Position Size vs. Max Cap</h2>
+              <span class="card-tag">trader-risk</span>
+            </div>
+            <div id="chart-allocation-bar" class="chart-box"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Normalized Performance Comparison (%)</h2>
+              <span class="card-hint">Tracks how your current target stocks moved together</span>
+            </div>
+            <div class="btn-group" id="compare-range-group">
+              <button class="chip" data-range="1mo">1M</button>
+              <button class="chip" data-range="3mo">3M</button>
+              <button class="chip active" data-range="6mo">6M</button>
+              <button class="chip" data-range="1y">1Y</button>
+              <button class="chip" data-range="2y">2Y</button>
+            </div>
+          </div>
+          <div id="chart-compare" class="chart-box chart-tall"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Proposed Orders &amp; Risk Gate</h2>
+            <span class="card-tag">Nothing placed automatically</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="overview-orders-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Ticker</th>
+                  <th>Company</th>
+                  <th>Side</th>
+                  <th>Target Weight</th>
+                  <th id="th-order-amt">Order (₹)</th>
+                  <th>Last Price</th>
+                  <th>Day %</th>
+                  <th>Risk Verdict</th>
+                  <th>Chart</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: STOCK PRICE CHARTS -->
+      <section id="tab-charts" class="tab-panel">
+        <div class="card toolbar-card">
+          <div class="toolbar-row">
+            <div class="pill-strip" id="chart-ticker-pills"></div>
+            <form id="chart-symbol-form" class="inline-form">
+              <input id="chart-symbol-input" type="text" placeholder="Any ticker (e.g. NVDA)" maxlength="10" />
+              <button class="btn btn-primary" type="submit">Load Chart</button>
+            </form>
+            <div class="btn-group" id="chart-range-group">
+              <button class="chip" data-range="1mo">1M</button>
+              <button class="chip" data-range="3mo">3M</button>
+              <button class="chip active" data-range="6mo">6M</button>
+              <button class="chip" data-range="1y">1Y</button>
+              <button class="chip" data-range="2y">2Y</button>
+              <button class="chip" data-range="5y">5Y</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-grid" id="quote-kpis"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 id="price-chart-title">Candlestick, SMA20, SMA50 &amp; Volume</h2>
+              <span class="card-hint" id="price-chart-subtitle">Delayed Yahoo Finance OHLCV data</span>
+            </div>
+            <span class="card-tag">Interactive Zoom</span>
+          </div>
+          <div id="chart-candlestick" class="chart-box chart-xl"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Daily Return (%)</h2>
+            <span class="card-tag">Volatility view</span>
+          </div>
+          <div id="chart-returns" class="chart-box chart-short"></div>
+        </div>
+      </section>
+
+      <!-- TAB: 13F COPYCAT -->
+      <section id="tab-copycat" class="tab-panel">
+        <div class="card toolbar-card">
+          <div class="toolbar-row">
+            <label class="field-inline">
+              <span>Investor / Fund</span>
+              <select id="copycat-filer-select"></select>
+            </label>
+            <label class="field-inline">
+              <span>Show Top</span>
+              <input id="copycat-top-show" type="number" min="3" max="30" value="15" />
+            </label>
+            <button id="btn-copycat-load" class="btn btn-secondary" type="button">Load 13F</button>
+            <label class="field-inline">
+              <span>Copy Top N</span>
+              <input id="copycat-top-copy" type="number" min="1" max="20" value="5" />
+            </label>
+            <button id="btn-copycat-apply" class="btn btn-primary" type="button">Apply to Targets &amp; Re-size</button>
+          </div>
+          <div id="copycat-meta-banner" class="banner-note">Select an investor to inspect their latest SEC 13F-HR filing.</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>Top Holdings (% of Reported 13F)</h2>
+              <span class="card-tag">Share classes combined</span>
+            </div>
+            <div id="chart-13f-treemap" class="chart-box chart-tall"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Quarter-over-Quarter Changes (% Shares)</h2>
+              <span class="card-tag">Added vs Trimmed</span>
+            </div>
+            <div id="chart-13f-diff" class="chart-box chart-tall"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>13F Holdings Table</h2>
+            <span class="card-tag" id="copycat-total-tag">—</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="copycat-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Ticker</th>
+                  <th>Issuer</th>
+                  <th>Shares</th>
+                  <th id="th-13f-val">Value</th>
+                  <th>% of 13F</th>
+                  <th>Inspect</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: BUDGET & RISK -->
+      <section id="tab-budget" class="tab-panel">
+        <div class="grid-2-asym">
+          <div class="card">
+            <div class="card-header">
+              <h2>Rules &amp; Budget Controls</h2>
+              <span class="card-tag">Updates trader/config.json</span>
+            </div>
+            <form id="budget-form" class="form-grid">
+              <label>
+                <span id="lbl-budget">Budget (₹)</span>
+                <input name="budget" type="number" min="1" step="any" required />
+              </label>
+              <label>
+                <span>Cash Buffer (%)</span>
+                <input name="cash_buffer_pct" type="number" min="0" max="90" step="1" required />
+              </label>
+              <label>
+                <span>Max Position Cap (%)</span>
+                <input name="max_position_pct" type="number" min="1" max="100" step="1" required />
+              </label>
+              <label>
+                <span id="lbl-max-order">Max Single Order (₹)</span>
+                <input name="max_order_usd" type="number" min="1" step="any" required />
+              </label>
+              <label>
+                <span id="lbl-min-order">Min Single Order (₹)</span>
+                <input name="min_order_usd" type="number" min="0" step="any" required />
+              </label>
+              <label>
+                <span>Max Orders / Day</span>
+                <input name="max_orders_per_day" type="number" min="1" max="100" step="1" required />
+              </label>
+              <label class="full-span">
+                <span>Blocked Tickers (comma-separated)</span>
+                <input name="blocked" type="text" placeholder="e.g. BAC, TSLA" />
+              </label>
+              <label class="checkbox-row full-span">
+                <input name="fractional" type="checkbox" />
+                <span>Allow fractional dollar orders (Alpaca style)</span>
+              </label>
+              <div class="full-span">
+                <button class="btn btn-primary btn-wide" type="submit">Recalculate Sizing &amp; Run Risk Check</button>
+              </div>
+            </form>
+            <p class="banner-note">
+              Safety locks enforced: <strong>paper = true</strong>, options, margin &amp; short selling stay <strong>disabled</strong>.
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Target Weight vs. Sized Allocation (%)</h2>
+              <span class="card-tag">Shows capping effect</span>
+            </div>
+            <div id="chart-budget-compare" class="chart-box chart-tall"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Risk Verdicts &amp; Alpaca Order Payloads</h2>
+            <span class="card-tag" id="risk-summary-tag">—</span>
+          </div>
+          <div id="risk-verdicts-list" class="verdict-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB: ANALYST / EARNINGS -->
+      <section id="tab-analyst" class="tab-panel">
+        <div class="card toolbar-card">
+          <div class="toolbar-row">
+            <div class="pill-strip" id="analyst-ticker-pills"></div>
+            <form id="analyst-form" class="inline-form">
+              <input id="analyst-symbol-input" type="text" placeholder="Ticker (e.g. AAPL)" maxlength="10" />
+              <select id="analyst-quarters">
+                <option value="6">6 Quarters</option>
+                <option value="8" selected>8 Quarters</option>
+                <option value="12">12 Quarters</option>
+              </select>
+              <button class="btn btn-primary" type="submit">Analyze SEC XBRL</button>
+            </form>
+          </div>
+          <div id="analyst-meta-banner" class="banner-note">Pulls reported 10-Q / 10-K financials straight from SEC EDGAR.</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2 id="h2-revenue">Quarterly Revenue &amp; Net Income</h2>
+              <span class="card-tag">with YoY Growth %</span>
+            </div>
+            <div id="chart-revenue" class="chart-box chart-tall"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Profitability Margins (%)</h2>
+              <span class="card-tag">Gross · Operating · Net</span>
+            </div>
+            <div id="chart-margins" class="chart-box chart-tall"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 id="h2-eps">Diluted EPS &amp; Quarter Details</h2>
+            <span class="card-tag">SEC XBRL Facts</span>
+          </div>
+          <div id="chart-eps" class="chart-box chart-short"></div>
+          <div class="table-wrap" style="margin-top:16px">
+            <table class="data-table" id="analyst-table">
+              <thead>
+                <tr>
+                  <th>Quarter</th>
+                  <th>Period End</th>
+                  <th>Revenue</th>
+                  <th>Rev YoY</th>
+                  <th>Net Inc</th>
+                  <th>EPS</th>
+                  <th>Gross %</th>
+                  <th>Op %</th>
+                  <th>Net %</th>
+                  <th>Filing</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: CONGRESS & NEWS -->
+      <section id="tab-signals" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>House PTR Filings (STOCK Act)</h2>
+                <span class="card-hint">Public disclosures filed up to 45 days after the trade — no inside info</span>
+              </div>
+              <form id="pelosi-form" class="inline-form">
+                <input id="pelosi-member-input" type="text" value="pelosi" placeholder="Member last name" />
+                <button class="btn btn-primary" type="submit">Check</button>
+              </form>
+            </div>
+            <div id="chart-ptr" class="chart-box chart-short"></div>
+            <div class="table-wrap" style="margin-top:12px">
+              <table class="data-table" id="pelosi-table">
+                <thead>
+                  <tr>
+                    <th>Filed</th>
+                    <th>Member</th>
+                    <th>District</th>
+                    <th>Doc ID</th>
+                    <th>PDF</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>News &amp; SEC 8-K Feed</h2>
+                <span class="card-hint">Headlines + 8-Ks for your current targets (last 72h)</span>
+              </div>
+              <button id="btn-news-refresh" class="btn btn-secondary" type="button">↻ Refresh News</button>
+            </div>
+            <div id="chart-news-tags" class="chart-box chart-short"></div>
+            <div id="news-list" class="news-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

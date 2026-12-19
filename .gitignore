@@ -1,0 +1,16 @@
+# Personal config & local state (never commit your email or keys)
+trader/config.json
+trader/state/
+trader/prices.json
+trader/orders.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.env
+*.log
