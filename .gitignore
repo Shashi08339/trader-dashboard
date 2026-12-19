@@ -3,6 +3,7 @@ trader/config.json
 trader/state/
 trader/prices.json
 trader/orders.json
+trader/watchlist.json
 
 # Python cache
 __pycache__/

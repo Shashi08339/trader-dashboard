@@ -8,6 +8,7 @@ installed trader-skill Python scripts. Never places brokerage orders.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import mimetypes
 import os
@@ -32,9 +33,12 @@ SKILLS_DIR = Path(
 )
 
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+QUOTE_RE = re.compile(r"^[\^A-Z][A-Z0-9.\-=]{0,12}$")
 CIK_RE = re.compile(r"^\d{1,10}$")
 MEMBER_RE = re.compile(r"^[A-Za-z0-9 ,.\-']{1,60}$")
 VALID_RANGES = {
+    "1d": "5m",
+    "5d": "15m",
     "1mo": "1d",
     "3mo": "1d",
     "6mo": "1d",
@@ -42,6 +46,7 @@ VALID_RANGES = {
     "2y": "1wk",
     "5y": "1wk",
 }
+DEFAULT_WATCHLIST = ["^GSPC", "^IXIC", "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "AXP", "KO", "BAC", "BRK-B", "JPM"]
 
 _CACHE: dict[str, tuple[float, object]] = {}
 
@@ -101,14 +106,16 @@ def run_skill_json(skill: str, script: str, args: list[str], timeout: int = 45):
     return code, None, (err.strip() or out.strip() or f"Exit code {code}")
 
 
-def fetch_yahoo_chart(symbol: str, range_key: str = "6mo") -> dict:
+def fetch_yahoo_chart(symbol: str, range_key: str = "6mo", fresh: bool = False) -> dict:
     interval = VALID_RANGES.get(range_key, "1d")
     if range_key not in VALID_RANGES:
         range_key = "6mo"
+    ttl = 15.0 if range_key in ("1d", "5d") else 60.0
     ckey = f"chart:{symbol}:{range_key}"
-    cached = cache_get(ckey, ttl=180.0)
-    if cached is not None:
-        return cached  # type: ignore[return-value]
+    if not fresh:
+        cached = cache_get(ckey, ttl=ttl)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
 
     url = (
         f"https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -119,6 +126,7 @@ def fetch_yahoo_chart(symbol: str, range_key: str = "6mo") -> dict:
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept": "application/json",
+            "Cache-Control": "no-cache",
         },
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -137,6 +145,7 @@ def fetch_yahoo_chart(symbol: str, range_key: str = "6mo") -> dict:
     closes = quote.get("close") or []
     volumes = quote.get("volume") or []
 
+    intraday = range_key in ("1d", "5d")
     candles = []
     for i, ts in enumerate(timestamps):
         o = opens[i] if i < len(opens) else None
@@ -146,7 +155,8 @@ def fetch_yahoo_chart(symbol: str, range_key: str = "6mo") -> dict:
         v = volumes[i] if i < len(volumes) else 0
         if None in (o, h, l, c):
             continue
-        date_str = time.strftime("%Y-%m-%d", time.gmtime(ts))
+        fmt = "%Y-%m-%d %H:%M" if intraday else "%Y-%m-%d"
+        date_str = time.strftime(fmt, time.gmtime(ts))
         candles.append(
             {
                 "date": date_str,
@@ -166,15 +176,96 @@ def fetch_yahoo_chart(symbol: str, range_key: str = "6mo") -> dict:
         "range": range_key,
         "interval": interval,
         "regularMarketPrice": meta.get("regularMarketPrice"),
+        "regularMarketTime": meta.get("regularMarketTime"),
         "previousClose": meta.get("chartPreviousClose") or meta.get("previousClose"),
         "regularMarketDayHigh": meta.get("regularMarketDayHigh"),
         "regularMarketDayLow": meta.get("regularMarketDayLow"),
+        "regularMarketVolume": meta.get("regularMarketVolume"),
         "fiftyTwoWeekHigh": meta.get("fiftyTwoWeekHigh"),
         "fiftyTwoWeekLow": meta.get("fiftyTwoWeekLow"),
         "candles": candles,
+        "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     cache_set(ckey, payload)
     return payload
+
+
+def fetch_single_quote(symbol: str) -> dict:
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{urllib.parse.quote(symbol)}?range=1d&interval=1d&includePrePost=true"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    item = ((raw.get("chart") or {}).get("result") or [{}])[0]
+    meta = item.get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+    if price is None:
+        raise ValueError(f"No price for {symbol}")
+    ts = meta.get("regularMarketTime")
+    return {
+        "symbol": symbol,
+        "name": meta.get("shortName") or meta.get("longName") or symbol,
+        "price": round(float(price), 4),
+        "prev_close": round(float(prev), 4) if prev else None,
+        "high": meta.get("regularMarketDayHigh"),
+        "low": meta.get("regularMarketDayLow"),
+        "volume": meta.get("regularMarketVolume"),
+        "exchange": meta.get("exchangeName") or "",
+        "currency": meta.get("currency") or "USD",
+        "market_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)) if ts else None,
+        "source": "yahoo",
+    }
+
+
+def fetch_quotes_batch(symbols: list[str], fresh: bool = False) -> dict:
+    ckey = f"quotes:{','.join(symbols)}"
+    if not fresh:
+        cached = cache_get(ckey, ttl=10.0)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
+    quotes = {}
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(symbols)))) as pool:
+        futs = {pool.submit(fetch_single_quote, s): s for s in symbols}
+        for fut in concurrent.futures.as_completed(futs):
+            sym = futs[fut]
+            try:
+                quotes[sym] = fut.result()
+            except Exception as exc:
+                errors.append({"symbol": sym, "error": str(exc)})
+    payload = {
+        "quotes": quotes,
+        "errors": errors,
+        "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    cache_set(ckey, payload)
+    return payload
+
+
+def get_watchlist() -> list[str]:
+    wl = read_json(TRADER_DIR / "watchlist.json", None)
+    if isinstance(wl, list) and wl:
+        items = [str(x).strip().upper() for x in wl if QUOTE_RE.match(str(x).strip().upper())]
+    else:
+        items = list(DEFAULT_WATCHLIST)
+    # Always include current target tickers without duplicates
+    seen = set()
+    merged = []
+    for s in [*items, *get_target_tickers()]:
+        if s and s not in seen:
+            seen.add(s)
+            merged.append(s)
+    return merged
 
 
 def get_target_tickers() -> list[str]:
@@ -184,11 +275,12 @@ def get_target_tickers() -> list[str]:
     return [t for t in tickers if TICKER_RE.match(t)]
 
 
-def fetch_fx_rate() -> dict:
+def fetch_fx_rate(fresh: bool = False) -> dict:
     ckey = "fx:USDINR"
-    cached = cache_get(ckey, ttl=600.0)
-    if cached is not None:
-        return cached  # type: ignore[return-value]
+    if not fresh:
+        cached = cache_get(ckey, ttl=15.0)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
     try:
         url = "https://query1.finance.yahoo.com/v8/finance/chart/USDINR=X?range=5d&interval=1d"
         req = urllib.request.Request(
@@ -247,6 +339,7 @@ def get_state_payload() -> dict:
         "clock": clock_data,
         "fx": fx,
         "tickers": get_target_tickers(),
+        "watchlist": get_watchlist(),
     }
 
 
@@ -302,7 +395,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/fx":
-                self.send_json(fetch_fx_rate())
+                fresh = (qs.get("fresh") or ["0"])[0] == "1"
+                self.send_json(fetch_fx_rate(fresh=fresh))
+                return
+
+            if path == "/api/watchlist":
+                self.send_json({"watchlist": get_watchlist()})
                 return
 
             if path == "/api/filers":
@@ -313,24 +411,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/chart":
                 symbol = (qs.get("symbol") or ["AAPL"])[0].strip().upper()
                 range_key = (qs.get("range") or ["6mo"])[0].strip().lower()
-                if not TICKER_RE.match(symbol):
+                fresh = (qs.get("fresh") or ["0"])[0] == "1"
+                if not QUOTE_RE.match(symbol):
                     self.send_json({"error": f"Invalid ticker: {symbol}"}, status=400)
                     return
-                self.send_json(fetch_yahoo_chart(symbol, range_key))
+                self.send_json(fetch_yahoo_chart(symbol, range_key, fresh=fresh))
                 return
 
             if path == "/api/compare":
                 raw_syms = (qs.get("symbols") or [""])[0]
                 range_key = (qs.get("range") or ["6mo"])[0].strip().lower()
+                fresh = (qs.get("fresh") or ["0"])[0] == "1"
                 syms = [s.strip().upper() for s in raw_syms.split(",") if s.strip()]
                 if not syms:
                     syms = get_target_tickers()[:6] or ["AAPL", "AXP", "GOOGL", "KO", "BAC"]
-                syms = [s for s in syms if TICKER_RE.match(s)][:8]
+                syms = [s for s in syms if QUOTE_RE.match(s)][:8]
                 series = []
                 errors = []
                 for sym in syms:
                     try:
-                        data = fetch_yahoo_chart(sym, range_key)
+                        data = fetch_yahoo_chart(sym, range_key, fresh=fresh)
                         candles = data["candles"]
                         if candles:
                             base = candles[0]["close"] or 1.0
@@ -357,21 +457,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             if path == "/api/quotes":
                 raw_syms = (qs.get("symbols") or [""])[0]
+                fresh = (qs.get("fresh") or ["0"])[0] == "1"
                 syms = [s.strip().upper() for s in raw_syms.split(",") if s.strip()]
                 if not syms:
-                    syms = get_target_tickers()[:10] or ["AAPL", "AXP", "GOOGL", "KO", "BAC"]
-                syms = [s for s in syms if TICKER_RE.match(s)][:15]
-                ckey = f"quotes:{','.join(syms)}"
-                cached = cache_get(ckey, ttl=60.0)
-                if cached is not None:
-                    self.send_json(cached)
-                    return
-                code, data, err = run_skill_json("trader-alerts", "alerts.py", ["quote", *syms, "--json"], timeout=25)
-                if data is not None:
-                    cache_set(ckey, data)
-                    self.send_json(data)
-                else:
-                    self.send_json({"error": err, "quotes": {}, "errors": [err]}, status=500)
+                    syms = get_watchlist()
+                syms = [s for s in syms if QUOTE_RE.match(s)][:30]
+                self.send_json(fetch_quotes_batch(syms, fresh=fresh))
                 return
 
             if path == "/api/copycat":
@@ -493,6 +584,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             body = self.read_body_json()
+
+            if path == "/api/watchlist":
+                action = str(body.get("action") or "add").lower()
+                symbol = str(body.get("symbol") or "").strip().upper()
+                if not QUOTE_RE.match(symbol):
+                    self.send_json({"error": f"Invalid ticker: {symbol}"}, status=400)
+                    return
+                wl = read_json(TRADER_DIR / "watchlist.json", None)
+                if not isinstance(wl, list) or not wl:
+                    wl = list(DEFAULT_WATCHLIST)
+                if action == "remove":
+                    wl = [s for s in wl if s != symbol]
+                elif symbol not in wl:
+                    wl.append(symbol)
+                write_json(TRADER_DIR / "watchlist.json", wl)
+                self.send_json({"ok": True, "watchlist": get_watchlist()})
+                return
 
             if path == "/api/copycat/apply":
                 cik = str(body.get("cik") or "1067983").strip()

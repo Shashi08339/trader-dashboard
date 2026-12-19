@@ -5,6 +5,9 @@
   const state = {
     app: null,
     quotes: {},
+    watchlist: [],
+    liveEnabled: true,
+    liveTimer: null,
     currency: "INR",
     fxRate: 92.31,
     fxLive: false,
@@ -184,11 +187,127 @@
   function rerenderAllCurrencyViews() {
     updateCurrencyLabels();
     renderOverview();
+    renderTickerTape();
+    renderWatchlistTable();
     renderBudgetForm();
     renderBudgetChartsAndVerdicts();
     if (state.lastChartData) renderPriceChart(state.lastChartData);
     if (state.lastCopycatData) renderCopycat(state.lastCopycatData);
     if (state.lastAnalystEntry) renderAnalyst(state.lastAnalystEntry);
+  }
+
+  const INDEX_LABELS = { "^GSPC": "S&P 500", "^IXIC": "NASDAQ", "^DJI": "DOW" };
+  function displaySym(sym) {
+    return INDEX_LABELS[sym] || sym;
+  }
+
+  function fmtVol(v) {
+    if (!v) return "—";
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
+    return String(v);
+  }
+
+  function fmtTimeLocal(iso) {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleString("en-IN", {
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      });
+    } catch (_) {
+      return iso;
+    }
+  }
+
+  function renderTickerTape() {
+    const tape = el("live-tape");
+    if (!tape) return;
+    const list = state.watchlist.length ? state.watchlist : state.app?.watchlist || [];
+    if (!list.length) {
+      tape.innerHTML = `<span class="tape-loading">No symbols tracked yet.</span>`;
+      return;
+    }
+    tape.innerHTML = list
+      .map((sym) => {
+        const q = state.quotes[sym];
+        const isIdx = sym.startsWith("^");
+        const priceTxt = q ? (isIdx ? Number(q.price).toLocaleString("en-US", { maximumFractionDigits: 2 }) : fmtMoney(q.price, 2)) : "—";
+        const pct = q && q.prev_close ? ((q.price - q.prev_close) / q.prev_close) * 100 : null;
+        const cls = pct == null ? "" : pct >= 0 ? "pos" : "neg";
+        return `
+        <button type="button" class="tape-item" data-chart-sym="${esc(sym)}" title="Click to open ${esc(sym)} chart">
+          <span class="tape-sym">${esc(displaySym(sym))}</span>
+          <span>${esc(priceTxt)}</span>
+          <span class="${cls}">${pct == null ? "" : fmtPct(pct, true)}</span>
+        </button>`;
+      })
+      .join("");
+    tape.querySelectorAll("[data-chart-sym]").forEach((btn) => {
+      btn.addEventListener("click", () => jumpToChart(btn.dataset.chartSym));
+    });
+  }
+
+  function renderWatchlistTable() {
+    const tbl = el("watchlist-table");
+    if (!tbl) return;
+    const tb = tbl.querySelector("tbody");
+    const list = state.watchlist.length ? state.watchlist : state.app?.watchlist || [];
+    const targetSet = new Set(state.app?.tickers || []);
+    tb.innerHTML = list
+      .map((sym) => {
+        const q = state.quotes[sym];
+        const isIdx = sym.startsWith("^");
+        const pct = q && q.prev_close ? ((q.price - q.prev_close) / q.prev_close) * 100 : null;
+        const priceTxt = q
+          ? isIdx
+            ? Number(q.price).toLocaleString("en-US", { maximumFractionDigits: 2 })
+            : fmtMoney(q.price, 2)
+          : "Loading…";
+        const rangeTxt =
+          q && q.low != null && q.high != null
+            ? isIdx
+              ? `${Number(q.low).toLocaleString("en-US", { maximumFractionDigits: 0 })} – ${Number(q.high).toLocaleString("en-US", { maximumFractionDigits: 0 })}`
+              : `${fmtMoney(q.low, 0)} – ${fmtMoney(q.high, 0)}`
+            : "—";
+        return `
+        <tr>
+          <td class="mono"><strong>${esc(displaySym(sym))}</strong>${isIdx ? ' <span class="badge badge-tag">IDX</span>' : targetSet.has(sym) ? ' <span class="badge badge-pass">TARGET</span>' : ""}</td>
+          <td>${esc(q?.name || sym)}</td>
+          <td class="mono"><strong>${esc(priceTxt)}</strong></td>
+          <td class="mono ${pct == null ? "" : pct >= 0 ? "pos" : "neg"}">${pct == null ? "—" : fmtPct(pct, true)}</td>
+          <td class="mono">${esc(rangeTxt)}</td>
+          <td class="mono">${fmtVol(q?.volume)}</td>
+          <td class="mono" style="font-size:11.5px;color:var(--text-muted)">${fmtTimeLocal(q?.market_time)}</td>
+          <td style="white-space:nowrap">
+            <button class="btn btn-secondary btn-sm" data-chart-sym="${esc(sym)}">Chart ↗</button>
+            ${!targetSet.has(sym) ? `<button class="btn btn-secondary btn-sm" data-rm-sym="${esc(sym)}" title="Remove from watchlist">×</button>` : ""}
+          </td>
+        </tr>`;
+      })
+      .join("");
+    tb.querySelectorAll("[data-chart-sym]").forEach((btn) => {
+      btn.addEventListener("click", () => jumpToChart(btn.dataset.chartSym));
+    });
+    tb.querySelectorAll("[data-rm-sym]").forEach((btn) => {
+      btn.addEventListener("click", () => removeWatchlistSymbol(btn.dataset.rmSym));
+    });
+  }
+
+  async function removeWatchlistSymbol(sym) {
+    try {
+      const res = await apiPost("/api/watchlist", { action: "remove", symbol: sym });
+      state.watchlist = res.watchlist || [];
+      renderTickerTape();
+      renderWatchlistTable();
+      toast(`Removed ${sym} from watchlist`);
+    } catch (err) {
+      toast(err.message, true);
+    }
   }
 
   // ---- Navigation ----
@@ -273,6 +392,7 @@
   async function loadState() {
     const data = await apiGet("/api/state");
     state.app = data;
+    state.watchlist = data.watchlist || [];
     if (data.fx?.rate) {
       state.fxRate = Number(data.fx.rate);
       state.fxLive = Boolean(data.fx.live);
@@ -451,14 +571,44 @@
     });
   }
 
-  async function loadQuotes() {
-    const syms = state.app?.tickers || [];
+  async function loadQuotes(fresh = false) {
+    const syms = state.watchlist.length ? state.watchlist : state.app?.tickers || [];
     if (!syms.length) return;
     try {
-      const data = await apiGet(`/api/quotes?symbols=${encodeURIComponent(syms.join(","))}`);
-      state.quotes = data.quotes || {};
+      const url = `/api/quotes?symbols=${encodeURIComponent(syms.join(","))}${fresh ? "&fresh=1" : ""}`;
+      const [qData, fxData] = await Promise.all([
+        apiGet(url),
+        fresh ? apiGet("/api/fx?fresh=1").catch(() => null) : Promise.resolve(null),
+      ]);
+      state.quotes = { ...state.quotes, ...(qData.quotes || {}) };
+      if (fxData?.rate) {
+        state.fxRate = Number(fxData.rate);
+        state.fxLive = Boolean(fxData.live);
+        updateCurrencyLabels();
+      }
+      renderTickerTape();
+      renderWatchlistTable();
       renderOverview();
+      const nowTxt = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      if (el("live-updated")) el("live-updated").textContent = `Last updated: ${nowTxt} IST`;
+      const isOpen = Boolean(state.app?.clock?.open);
+      if (el("live-note")) {
+        el("live-note").textContent = isOpen
+          ? "NYSE open · Yahoo Finance live feed (auto-refreshing every 15s)"
+          : "NYSE closed · Showing latest closing print (auto-checks every 15s; live ticks resume at next open)";
+      }
     } catch (_) {}
+  }
+
+  function startLivePolling() {
+    if (state.liveTimer) clearInterval(state.liveTimer);
+    state.liveTimer = setInterval(() => {
+      if (!state.liveEnabled || document.hidden) return;
+      loadQuotes(true);
+      if (state.activeTab === "charts" && (state.chartRange === "1d" || state.chartRange === "5d")) {
+        loadPriceChart(state.activeSymbol, state.chartRange, true);
+      }
+    }, 15000);
   }
 
   async function loadCompare(rangeKey) {
@@ -503,10 +653,10 @@
   }
 
   // ---- Candlestick Price Chart ----
-  async function loadPriceChart(symbol, rangeKey) {
-    el("price-chart-title").textContent = `Loading ${symbol} (${rangeKey.toUpperCase()})…`;
+  async function loadPriceChart(symbol, rangeKey, fresh = false) {
+    if (!fresh) el("price-chart-title").textContent = `Loading ${symbol} (${rangeKey.toUpperCase()})…`;
     try {
-      const data = await apiGet(`/api/chart?symbol=${encodeURIComponent(symbol)}&range=${rangeKey}`);
+      const data = await apiGet(`/api/chart?symbol=${encodeURIComponent(symbol)}&range=${rangeKey}${fresh ? "&fresh=1" : ""}`);
       state.lastChartData = data;
       renderPriceChart(data);
     } catch (err) {
@@ -1200,11 +1350,35 @@
 
   el("btn-news-refresh").addEventListener("click", loadNews);
 
+  el("btn-live-toggle").addEventListener("click", () => {
+    state.liveEnabled = !state.liveEnabled;
+    const btn = el("btn-live-toggle");
+    btn.classList.toggle("paused", !state.liveEnabled);
+    btn.textContent = state.liveEnabled ? "● LIVE · 15s" : "❚❚ PAUSED";
+    if (state.liveEnabled) loadQuotes(true);
+    toast(state.liveEnabled ? "Live auto-refresh resumed (15s)" : "Live auto-refresh paused");
+  });
+
+  el("watchlist-add-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const sym = el("watchlist-add-input").value.trim().toUpperCase();
+    if (!sym) return;
+    try {
+      const res = await apiPost("/api/watchlist", { action: "add", symbol: sym });
+      state.watchlist = res.watchlist || [];
+      el("watchlist-add-input").value = "";
+      await loadQuotes(true);
+      toast(`Added ${sym} to live watchlist!`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
   el("btn-refresh").addEventListener("click", async () => {
-    toast("Refreshing live data…");
+    toast("Refreshing live market data…");
     await loadState();
-    await Promise.all([loadQuotes(), loadCompare(state.compareRange)]);
-    if (state.activeTab === "charts") loadPriceChart(state.activeSymbol, state.chartRange);
+    await Promise.all([loadQuotes(true), loadCompare(state.compareRange)]);
+    if (state.activeTab === "charts") loadPriceChart(state.activeSymbol, state.chartRange, true);
     if (state.activeTab === "copycat") loadCopycat();
     if (state.activeTab === "analyst") loadAnalyst(state.analystSymbol);
     if (state.activeTab === "signals") {
@@ -1218,8 +1392,11 @@
     try {
       await loadFilers();
       await loadState();
-      loadQuotes();
+      renderTickerTape();
+      renderWatchlistTable();
+      await loadQuotes(true);
       loadCompare(state.compareRange);
+      startLivePolling();
     } catch (err) {
       toast(`Startup error: ${err.message}`, true);
       el("page-subtitle").textContent = "Failed to load state from server.py";
